@@ -8,6 +8,7 @@
  * modified by Nikolas Tan:
  * - add Arena API
  * - length-based string
+ * - remove line-wrapping at 72 lines
  */
 
 /**
@@ -27,10 +28,8 @@ String8 base64_encode(Arena* arena, String8 src)
 	unsigned char *pos;
   String8 out = {0};
 	const unsigned char *end, *in;
-	int line_len;
 
 	out.size = src.size * 4 / 3 + 4; /* 3-byte blocks to 4-byte */
-	out.size += out.size / 72; /* line feeds */
 	out.size++; /* nul termination */
 	if (out.size < src.size)
 		return out; /* integer overflow */
@@ -41,18 +40,12 @@ String8 base64_encode(Arena* arena, String8 src)
 	end = src.str + src.size;
 	in = src.str;
 	pos = out.str;
-	line_len = 0;
 	while (end - in >= 3) {
 		*pos++ = base64_table[in[0] >> 2];
 		*pos++ = base64_table[((in[0] & 0x03) << 4) | (in[1] >> 4)];
 		*pos++ = base64_table[((in[1] & 0x0f) << 2) | (in[2] >> 6)];
 		*pos++ = base64_table[in[2] & 0x3f];
 		in += 3;
-		line_len += 4;
-		if (line_len >= 72) {
-			*pos++ = '\n';
-			line_len = 0;
-		}
 	}
 
 	if (end - in) {
@@ -66,11 +59,7 @@ String8 base64_encode(Arena* arena, String8 src)
 			*pos++ = base64_table[(in[1] & 0x0f) << 2];
 		}
 		*pos++ = '=';
-		line_len += 4;
 	}
-
-	if (line_len)
-		*pos++ = '\n';
 
 	*pos = '\0';
 	if (out.size)
