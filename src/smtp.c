@@ -90,13 +90,13 @@ fn String8 smtp_command_ehlo(Arena* arena, String8 rcpt) {
 
 fn String8 smtp_command_from(Arena* arena, String8 from) {
   String8 res =
-      str8f(arena, "MAIL FROM: <%.*s>%.*s", str8_fmt(from), str8_fmt(CRLF));
+      str8f(arena, "MAIL FROM:<%.*s>%.*s", str8_fmt(from), str8_fmt(CRLF));
   return res;
 }
 
 fn String8 smtp_command_to(Arena* arena, String8 to) {
   String8 res =
-      str8f(arena, "RCPT TO: <%.*s>%.*s", str8_fmt(to), str8_fmt(CRLF));
+      str8f(arena, "RCPT TO:<%.*s>%.*s", str8_fmt(to), str8_fmt(CRLF));
   return res;
 }
 

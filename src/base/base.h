@@ -124,7 +124,10 @@ fn b32 plat_mem_release(void* ptr, u64 size);
   (CheckNil(nil, f) ? ((f) = (l) = (n), SetNil(nil, (n)->next))                \
                     : ((l)->next = (n), (l) = (n), SetNil(nil, (n)->next)))
 #define SLLQueuePush(f, l, n) SLLQueuePush_NZ(0, f, l, n, next)
-// #define SLLQUeuePop(nil, f, l)
+#define SLLQueuePop_NZ(nil,f,l,next) ((f)==(l)?\
+(SetNil(nil,f),SetNil(nil,l)):\
+((f)=(f)->next))
+#define SLLQueuePop(f,l) SLLQueuePop_NZ(0,f,l,next)
 
 //- rjf: singly-linked, singly-headed lists (stacks)
 #define SLLStackPush_N(f, n, next) ((n)->next = (f), (f) = (n))

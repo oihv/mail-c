@@ -1,10 +1,13 @@
 # mail-c
-An E-mail application implementation to satisfy a course of "Network Programming" in BIT Fall 2026 semester.
+An E-mail client implementation to satisfy a course of "Network Programming" in BIT Fall 2026 semester.
+
+The client uses SMTP and POP3 protocol.
 
 ## TECH STACK
 - C
-- SQLite
-- UNIX socket API
+- SQLite (persistent storage)
+- UNIX socket API (network programming)
+- OpenSSL (TLS)
 
 ## TODO
 - [x] config file parsing (key value pair in .txt)

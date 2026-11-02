@@ -67,6 +67,8 @@ SSL_CTX *ssl_ctx = NULL;   // global, created once
 fn void tls_init(void);
 fn void tls_cleanup(void);
 fn Net_SSL tls_connect(int fd);
+fn void tls_close(SSL* ssl);
+fn Net_SSL tls_restart(SSL* ssl);
 
 // helper
 fn void* get_in_addr(struct sockaddr* sa);

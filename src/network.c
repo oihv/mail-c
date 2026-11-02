@@ -179,7 +179,6 @@ fn Net_Result recv_until_crlf(int fd, String8* buf) {
   }
   buf->size = result.bytes;
   bytes_sent += result.bytes;
-  // TODO: need to adjust RECV_CAP after each call
   while (
       !str8_compare(str8_substr(*buf, r1u64(buf->size - 2, buf->size)), CRLF)) {
     log_infof("calling recv_all again since crlf is not found\n");
@@ -335,10 +334,26 @@ fn Net_Result send_all_tls(SSL* ssl, String8 data) {
 }
 
 // TLS
+/* Key logging callback: OpenSSL will call this function when key material is generated */
+static void keylog_callback(const SSL *ssl, const char *line) {
+    const char *filename = getenv("SSLKEYLOGFILE");
+    if (filename == NULL) return;
+
+    FILE *fp = fopen(filename, "a");
+    if (fp) {
+        fprintf(fp, "%s\n", line);
+        fclose(fp);
+    }
+}
+
 fn void tls_init(void) {
   SSL_library_init();
   SSL_load_error_strings();
   ssl_ctx = SSL_CTX_new(TLS_client_method());
+
+  /* Register the callback—this is the critical step */
+  SSL_CTX_set_keylog_callback(ssl_ctx, keylog_callback);
+
   SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL); // local testing
 }
 
@@ -367,4 +382,25 @@ fn Net_SSL tls_connect(int fd) {
   }
 
   return out;
+}
+
+fn void tls_close(SSL* ssl) {
+  // Attempt a clean TLS shutdown
+  int ret = SSL_shutdown(ssl);
+
+  // If the first call returned 0, it sent our alert and is waiting for the
+  // peer's. For a blocking socket, calling it a second time will wait for the
+  // server's response.
+  if (ret == 0) {
+    ret = SSL_shutdown(ssl);
+  }
+
+  // Check the final result
+  if (ret < 0) {
+    // Handle error (e.g., using SSL_get_error)
+    // Note: If you already had a fatal error, don't call SSL_shutdown.
+  }
+
+  // Now it's safe to free the SSL object and close the socket
+  SSL_free(ssl);
 }

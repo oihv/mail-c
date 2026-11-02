@@ -37,37 +37,37 @@ int main(int argc, char* argv[]) {
 
   ctx.conf = config_from_file(perm_arena, str8_cstring(argv[1]));
 
-  // setup socket
-  Net_Socket conn_result = net_connect(ctx.conf.addr, ctx.conf.pop3_port);
-  if (conn_result.status != Net_Status_Ok) {
-    goto cleanup;
-  }
-  ctx.pop3_fd = conn_result.fd;
+  // initialization
+  {
+    // setup socket
+    Net_Socket conn_result = net_connect(ctx.conf.addr, ctx.conf.pop3_port);
+    if (conn_result.status != Net_Status_Ok) {
+      goto cleanup;
+    }
+    ctx.pop3_fd = conn_result.fd;
 
-  // connect tls
-  Net_SSL ssl_result = tls_connect(ctx.pop3_fd);
-  if (ssl_result.ok == false) {
-    goto cleanup;
-  }
-  ctx.pop3_ssl = ssl_result.ssl;
+    // connect tls
+    Net_SSL ssl_result = tls_connect(ctx.pop3_fd);
+    if (ssl_result.ok == false) {
+      goto cleanup;
+    }
+    ctx.pop3_ssl = ssl_result.ssl;
 
-  // recv buffer
-  String8 recv_buf = {.str = arena_push(perm_arena, RECV_CAP + 1, true),
-                      .size = 0};
-  ctx.recv_buf = recv_buf;
+    // recv buffer
+    String8 recv_buf = {.str = arena_push(perm_arena, RECV_CAP + 1, true),
+                        .size = 0};
+    ctx.recv_buf = recv_buf;
 
-  // check for server ready message
-  recv_until_crlf_tls(ctx.pop3_ssl, &ctx.recv_buf);
-  if (log_scope_peek_count(LogMsgKind_UserError) > 0)
-    goto cleanup;
+    // check for server ready message
+    Net_Result recv_res = recv_until_crlf_tls(ctx.pop3_ssl, &ctx.recv_buf);
+    if (recv_res.status != Net_Status_Ok)
+      goto cleanup;
 
-  i32 res = pop3_is_response_ok(ctx.recv_buf);
-  if (log_scope_peek_count(LogMsgKind_UserError) > 0)
-    goto cleanup;
-
-  if (res == 0) {
-    printf("POP3 server is not ready\n");
-    goto cleanup;
+    POP3_Result res = pop3_is_response_ok(ctx.recv_buf);
+    if (res.ok == false && res.reply == POP3_Err) {
+      printf("POP3 Server response error\n");
+      goto cleanup;
+    }
   }
 
   printf("Connected to server\n");
@@ -88,13 +88,16 @@ int main(int argc, char* argv[]) {
     case CLI_State_Compose:
       cli_compose(&ctx);
       break;
-    case CLI_State_Quit:
+    case CLI_State_Refresh:
+      cli_refresh(&ctx);
       break;
+    case CLI_State_Quit:
     case CLI_State_COUNT:
       break;
     }
   }
 
+  tls_close(ctx.pop3_ssl);
   close(ctx.pop3_fd);
   tls_cleanup();
 

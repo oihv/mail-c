@@ -11,6 +11,7 @@ fn POP3_Result pop3_is_response_ok(String8 rep) {
     log_user_errorf("unrecognized POP3 server response\n");
     out.ok = false;
   }
+  return out;
 }
 
 fn POP3_Result pop3_send_and_response_ok(int fd, String8 cmd, String8* buf) {

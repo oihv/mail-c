@@ -24,19 +24,17 @@ fn void cli_login(Arena* arena, CLI* ctx) {
     printf("Enter your email address:\n");
     username = cli_read_line(scratch.arena);
 
-    log_scope_begin();
-    b32 res =
+    POP3_Result res =
         pop3_send_and_response_ok_tls(ctx->pop3_ssl,
                                       str8f(scratch2.arena, "USER %.*s%.*s",
                                             str8_fmt(username), str8_fmt(CRLF)),
                                       &ctx->recv_buf);
-    String8 error = log_scope_peek(scratch2.arena, LogMsgKind_UserError);
-    if (error.size > 0) {
-      append_data_to_file_path(ctx->conf.log_path, error);
+    if (!res.ok) {
+      printf("Connection error\n");
       continue;
     }
 
-    if (res == 0) {
+    if (res.reply == POP3_Err) {
       printf("Username not recognized by the server.\nTry again\n");
       continue;
     }
@@ -52,19 +50,17 @@ fn void cli_login(Arena* arena, CLI* ctx) {
     printf("Enter the password for username %.*s:\n", str8_fmt(username));
     password = cli_read_line(scratch.arena);
 
-    log_scope_begin();
-    b32 res =
+    POP3_Result res =
         pop3_send_and_response_ok_tls(ctx->pop3_ssl,
                                       str8f(scratch2.arena, "PASS %.*s%.*s",
                                             str8_fmt(password), str8_fmt(CRLF)),
                                       &ctx->recv_buf);
-    String8 error = log_scope_peek(scratch2.arena, LogMsgKind_UserError);
-    if (error.size > 0) {
-      append_data_to_file_path(ctx->conf.log_path, error);
+    if (!res.ok) {
+      printf("Connection error\n");
       goto cleanup;
     }
 
-    if (res == 0) {
+    if (res.reply == POP3_Err) {
       printf("Wrong password!\nTry Again\n");
       goto cleanup;
     }
@@ -88,9 +84,9 @@ fn void cli_menu(CLI* ctx) {
   Temp scratch = arena_scratch_get(0, 0);
   printf("---EMAIL CLIENT MENU---\nwelcome %.*s\n[1] check inbox\n[2] compose "
          "and send "
-         "email\n[q] quit\n",
+         "email\n[r] refresh\n[q] quit\n",
          str8_fmt(ctx->username));
-  printf("Select menu (1,2,q):\n");
+  printf("Select menu (1,2,r,q):\n");
 
   b32 ok = 0;
   while (!ok) {
@@ -101,6 +97,8 @@ fn void cli_menu(CLI* ctx) {
       ctx->current_state = CLI_State_Inbox;
     } else if (str8_compare_cstring(opt, "2")) {
       ctx->current_state = CLI_State_Compose;
+    } else if (str8_compare_cstring(opt, "r")) {
+      ctx->current_state = CLI_State_Refresh;
     } else if (str8_compare_cstring(opt, "q")) {
       ctx->current_state = CLI_State_Quit;
       printf("Quitting...\n");
@@ -127,8 +125,9 @@ void cli_inbox(CLI* ctx) {
     goto cleanup;
   }
 
-  if (pop3_is_response_ok(ctx->recv_buf).ok == false) {
-    printf("Server response error\n");
+  POP3_Result res = pop3_is_response_ok(ctx->recv_buf);
+  if (res.ok == false && res.reply == POP3_Err) {
+    printf("POP3 Server response error\n");
     goto cleanup;
   }
 
@@ -286,8 +285,6 @@ void cli_compose(CLI* ctx) {
       imf_message_compose(scratch.arena, imf_local_date(scratch.arena),
                           ctx->username, recipients, data_joined);
 
-  log_scope_begin();
-
   Net_Result result = {0};
 
   Net_Socket conn_result = net_connect(ctx->conf.addr, ctx->conf.smtp_port);
@@ -295,8 +292,9 @@ void cli_compose(CLI* ctx) {
     printf("Error when trying to connect to SMTP port\n");
     goto cleanup;
   }
+  int smtp_fd = conn_result.fd;
 
-  Net_SSL ssl_result = tls_connect(conn_result.fd);
+  Net_SSL ssl_result = tls_connect(smtp_fd);
   if (ssl_result.ok == false) {
     printf("Error when initiating TLS handshake to SMTP port\n");
     goto cleanup;
@@ -363,7 +361,6 @@ void cli_compose(CLI* ctx) {
     } else if (str8_compare_cstring(str8_substr(message->string, r1u64(0, 10)),
                                     "AUTH PLAIN")) {
       ok_code = RC_AUTH_SUCCESS;
-      is_sending_data = 1;
     }
 
     if (smtp_get_reply_code(ctx->recv_buf) != ok_code) {
@@ -382,7 +379,88 @@ void cli_compose(CLI* ctx) {
 
   ctx->current_state = CLI_State_Menu;
 cleanup:;
-  LogScopeResult log = log_scope_end(scratch.arena, LogMsgKind_All);
-  append_data_to_file_path(ctx->conf.log_path, log.string);
+  if (ssl_result.ok)
+    tls_close(smtp_ssl);
+  if (conn_result.status == Net_Status_Ok)
+    close(smtp_fd);
   arena_scratch_release(scratch);
+}
+
+fn void cli_refresh(CLI* ctx) {
+  printf("Restarting...");
+
+  Temp scratch = arena_scratch_get(0, 0);
+
+  tls_close(ctx->pop3_ssl);
+  close(ctx->pop3_fd);
+
+  Net_Socket conn_result = net_connect(ctx->conf.addr, ctx->conf.pop3_port);
+  if (conn_result.status != Net_Status_Ok) {
+    printf("Error at socket setup\n");
+    goto cleanup;
+  }
+  ctx->pop3_fd = conn_result.fd;
+
+  Net_SSL ssl_result = tls_connect(ctx->pop3_fd);
+  if (ssl_result.ok == false) {
+    printf("Error at tls connection\n");
+    goto cleanup;
+  }
+  ctx->pop3_ssl = ssl_result.ssl;
+
+  // check for server ready message
+  {
+    Net_Result recv_res = recv_until_crlf_tls(ssl_result.ssl, &ctx->recv_buf);
+    if (recv_res.status != Net_Status_Ok)
+      goto cleanup;
+
+    POP3_Result res = pop3_is_response_ok(ctx->recv_buf);
+    if (res.ok == false && res.reply == POP3_Err) {
+      printf("POP3 Server response error\n");
+      goto cleanup;
+    }
+  }
+
+  // username
+  {
+    POP3_Result res = pop3_send_and_response_ok_tls(
+        ctx->pop3_ssl,
+        str8f(scratch.arena, "USER %.*s%.*s", str8_fmt(ctx->username),
+              str8_fmt(CRLF)),
+        &ctx->recv_buf);
+    if (!res.ok) {
+      printf("Connection error\n");
+      goto cleanup;
+    }
+
+    if (res.reply == POP3_Err) {
+      printf("Username not recognized by the server.\nTry again\n");
+      goto cleanup;
+    }
+  }
+
+  // password
+  {
+    POP3_Result res = pop3_send_and_response_ok_tls(
+        ctx->pop3_ssl,
+        str8f(scratch.arena, "PASS %.*s%.*s", str8_fmt(ctx->password),
+              str8_fmt(CRLF)),
+        &ctx->recv_buf);
+
+    if (!res.ok) {
+      printf("Connection error\n");
+      goto cleanup;
+    }
+
+    if (res.reply == POP3_Err) {
+      printf("Wrong password!\nTry Again\n");
+      goto cleanup;
+    }
+  }
+
+  printf("DONE\n");
+
+cleanup:;
+  arena_scratch_release(scratch);
+  ctx->current_state = CLI_State_Menu;
 }

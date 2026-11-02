@@ -6,6 +6,7 @@ typedef enum {
   CLI_State_Menu,
   CLI_State_Inbox,
   CLI_State_Compose,
+  CLI_State_Refresh,
   CLI_State_Quit,
   CLI_State_COUNT
 } CLI_State;
