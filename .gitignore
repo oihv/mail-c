@@ -4,4 +4,4 @@ server.log.*
 *.db
 database.db*
 images/
-
+.env

@@ -8,8 +8,10 @@
 -include ./config.h
 -include ./db.h
 -include ./imf.h
+-include ./gui.h
 -include ./network.h
 -include ./pop3.h
 -include ./parse.h
 -include ./smtp.h
+-include ./text_input.h
 -include ./threadpool.h
