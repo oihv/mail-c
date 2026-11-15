@@ -13,7 +13,7 @@ fn String8 cli_read_line(Arena* arena) {
 
 #define MAX_USERNAME_LENGTH 256
 #define MAX_PASS_LENGTH 256
-fn void cli_login(Arena* arena, CLI* ctx) {
+fn void cli_login(Arena* arena, Context* ctx) {
   Temp scratch = arena_scratch_get(0, 0);
   String8 username = {0};
   String8 password = {0};
@@ -80,7 +80,7 @@ fn void cli_login(Arena* arena, CLI* ctx) {
   arena_scratch_release(scratch);
 }
 
-fn void cli_menu(CLI* ctx) {
+fn void cli_menu(Context* ctx) {
   Temp scratch = arena_scratch_get(0, 0);
   printf("---EMAIL CLIENT MENU---\nwelcome %.*s\n[1] check inbox\n[2] compose "
          "and send "
@@ -110,7 +110,7 @@ fn void cli_menu(CLI* ctx) {
   arena_scratch_release(scratch);
 }
 
-void cli_inbox(CLI* ctx) {
+void cli_inbox(Context* ctx) {
   Temp scratch = arena_scratch_get(0, 0);
   if (send_all_tls(ctx->pop3_ssl,
                    str8f(scratch.arena, "LIST%.*s", str8_fmt(CRLF)))
@@ -251,7 +251,7 @@ cleanup:
 
 #define MAX_RECIPIENT 15
 #define MAX_DATA_LINE 1064
-void cli_compose(CLI* ctx) {
+void cli_compose(Context* ctx) {
   Temp scratch = arena_scratch_get(0, 0);
 
   printf("Recipient To: (separate with ',' for multiple recipients)\n");
@@ -386,7 +386,7 @@ cleanup:;
   arena_scratch_release(scratch);
 }
 
-fn void cli_refresh(CLI* ctx) {
+fn void cli_refresh(Context* ctx) {
   printf("Restarting...");
 
   Temp scratch = arena_scratch_get(0, 0);

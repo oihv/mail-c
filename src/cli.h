@@ -11,15 +11,8 @@ typedef enum {
   CLI_State_COUNT
 } CLI_State;
 
-typedef struct {
-  CLI_State current_state;
-  Config conf;
-  int pop3_fd;
-  SSL* pop3_ssl;
-  String8 recv_buf;
-  String8 username;
-  String8 password;
-} CLI;
+// forward declare from client.h
+typedef struct Context Context;
 
 // Large enough for the biggest single input line (the recipient list, which is
 // MAX_RECIPIENT addresses of up to MAX_USERNAME_LENGTH bytes separated by ';').
@@ -28,9 +21,9 @@ typedef struct {
 #define MAX_PASS_LENGTH 256
 
 fn String8 cli_read_line(Arena* arena);
-fn void cli_login(Arena* arena, CLI* ctx);
-fn void cli_menu(CLI* ctx);
-fn void cli_inbox(CLI* ctx);
-fn void cli_compose(CLI* ctx);
+fn void cli_login(Arena* arena, Context* ctx);
+fn void cli_menu(Context* ctx);
+fn void cli_inbox(Context* ctx);
+fn void cli_compose(Context* ctx);
 
 #endif

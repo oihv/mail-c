@@ -2,3 +2,11 @@ Completion:
   HeaderInsertion: Never
 Diagnostics:
   UnusedIncludes: None
+---
+# These headers are self-contained. Forcing the other project headers into
+# them causes clangd's preamble to recursively include the header being
+# analyzed, so strip the forced includes for these two files only.
+If:
+  PathMatch: [src/base/base\.h, src/text_input\.h]
+CompileFlags:
+  Remove: [-include]
