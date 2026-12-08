@@ -10,6 +10,13 @@ typedef void *(*AsyncWorkFn)(void *user_data);
 typedef void (*AsyncCompleteFn)(void *result, void *user_data);
 typedef void (*AsyncResultFreeFn)(void *result);
 
+/*
+ * Arena that belongs to the job currently running on the worker thread.
+ * Work functions allocate their result (and any strings attached to it) here.
+ * The arena stays alive until the completion callback has run.
+ */
+Arena *async_result_arena(void);
+
 /* Create and start the async subsystem. */
 Async *async_create();
 

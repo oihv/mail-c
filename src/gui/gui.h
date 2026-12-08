@@ -12,7 +12,7 @@
 #include "text_input.h"
 #include "text_input.c"
 
-typedef enum { GUI_State_Login, GUI_State_Menu } GUI_State;
+typedef enum { GUI_State_Login, GUI_State_Menu, GUI_State_Compose } GUI_State;
 
 typedef struct Notif Notif;
 struct Notif {
@@ -164,5 +164,10 @@ const Clay_Color COLOR_NORD15 = (Clay_Color){180, 142, 173, 255};
 
 fn void gui_login(Context* ctx);
 fn void gui_menu(Context* ctx);
+fn void gui_compose(Context* ctx);
+
+fn void notif_push(Context* ctx, String8 msg);
+fn void notif_update(Context* ctx, f32 dt);
+fn void gui_notifications(Context* ctx);
 
 #endif // GUI_H

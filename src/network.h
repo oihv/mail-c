@@ -84,6 +84,10 @@ fn Net_Result recv_until_crlf(int fd, String8* buf);
 fn Net_Result recv_until_crlf_tls(SSL* ssl, String8* buf);
 fn Net_Result recv_until_dot_crlf(int fd, String8* buf);
 fn Net_Result recv_until_dot_crlf_tls(SSL* ssl, String8* buf);
+// Continues a multi-line receive when `buf` already holds `start` bytes.
+fn Net_Result recv_until_dot_crlf_tls_ex(SSL* ssl, String8* buf, u64 start);
+// Reads a complete (possibly multi-line) SMTP reply.
+fn Net_Result recv_smtp_reply_tls(SSL* ssl, String8* buf);
 fn Net_Result send_all(int fd, String8 data);
 fn Net_Result send_all_tls(SSL* ssl, String8 data);
 

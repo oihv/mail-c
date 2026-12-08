@@ -1,0 +1,956 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+
+% Basic information
+\newcommand{\coursename}{Computer Network Course Practice}
+\newcommand{\projecttitle}{Design and Implementation of a Lightweight Email Client}
+\newcommand{\semester}{2026 Fall}
+\newcommand{\schoolname}{School of Computer Science and Technology}
+\newcommand{\universityname}{Beijing Institute of Technology}
+
+\newcommand{\studentid}{1820232065}
+\newcommand{\studentname}{Nikolas Tan}
+\newcommand{\reportdate}{November 15, 2026}
+
+% Packages used by the report.
+\usepackage[T1]{fontenc}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{float}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{hyperref}
+\usepackage{caption}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!50!black,
+  urlcolor=blue!50!black,
+  citecolor=blue!50!black
+}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{green!40!black},
+  stringstyle=\color{red!50!black},
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  numbersep=8pt,
+  frame=single,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  captionpos=b
+}
+
+\captionsetup{font=small,labelfont=bf}
+
+% Simple instruction text used throughout the template.
+\newcommand{\prompt}[1]{\textit{#1}}
+
+\begin{document}
+
+% -------------------------------------------------
+% Cover page
+% -------------------------------------------------
+\begin{titlepage}
+\centering
+
+\vspace*{2cm}
+
+{\Large \coursename\par}
+
+\vspace{2cm}
+
+{\LARGE\bfseries \projecttitle\par}
+
+\vspace{0.8cm}
+
+{\Large Report\par}
+
+\vfill
+
+\begin{tabular}{ll}
+Student ID: & \studentid \\[1em]
+Name:       & \studentname \\[1em]
+Date:       & \reportdate
+\end{tabular}
+
+\vfill
+
+{\schoolname\par}
+{\universityname\par}
+
+\vspace{0.8cm}
+
+{\semester\par}
+
+\end{titlepage}
+
+% -------------------------------------------------
+\section{Requirements}
+% -------------------------------------------------
+
+The goal of this project is to build a lightweight electronic mail client that
+speaks the real SMTP and POP3 protocols over TCP. The client should be small,
+understandable, and self-contained: it must not delegate the required protocol
+work to a high-level mail library. The implementation is written in C and uses
+only a small set of system libraries, SQLite for persistence, and OpenSSL for
+optional TLS transport.
+
+\subsection{Basic requirements}
+
+The basic project requirements are listed below, together with their status in
+the final implementation.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}p{0.52\linewidth}p{0.12\linewidth}p{0.28\linewidth}@{}}
+\toprule
+Requirement & Status & Notes \\
+\midrule
+One account connected to one test server & Done & Account is entered at runtime; server address and ports come from the configuration file. \\
+Plain-text SMTP sending & Done & Manual \texttt{EHLO}, \texttt{AUTH PLAIN}, \texttt{MAIL FROM}, \texttt{RCPT TO}, \texttt{DATA}, \texttt{QUIT}. \\
+POP3 receiving & Done & \texttt{USER}, \texttt{PASS}, \texttt{STAT}, \texttt{LIST}, \texttt{RETR}, \texttt{DELE}, \texttt{QUIT}; \texttt{UIDL} is used when available. \\
+Simple Inbox and message viewer & Done & Desktop GUI built with raylib and Clay. A terminal interface also remains in the source tree. \\
+Local message storage & Done & SQLite cache, one row per message per account. \\
+Basic error handling and logging & Done & Protocol errors, connection errors, invalid input, and authentication failures are reported in the UI and/or log. \\
+\bottomrule
+\end{tabular}
+\caption{Basic requirements and their implementation status.}
+\end{table}
+
+\subsection{Beyond the basic requirements}
+
+The project also contains several features that go beyond the minimum
+requirements. They are separated here so that the basic scope remains clear.
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{TLS transport.} POP3 and SMTP connections can be wrapped in TLS
+        through OpenSSL. The current demonstration uses the implicit-TLS ports
+        of a local test server.
+  \item \textbf{Desktop GUI.} The client has a login screen, an inbox with a
+        message list and reader pane, a compose window, notifications, and
+        operation-in-progress feedback.
+  \item \textbf{Asynchronous operations.} Authentication, refresh, compose, and
+        delete run on a worker thread so the UI remains responsive.
+  \item \textbf{Batch refresh and offline reading.} A refresh retrieves all
+        missing messages in one pass and stores them in SQLite. Selecting a
+        message afterwards only reads the local database; it does not send a
+        \texttt{RETR} command.
+  \item \textbf{Stable message identity.} POP3 \texttt{UIDL} identifiers are
+        used as cache keys when the server supports them, so a refresh does not
+        re-download messages that are already cached.
+  \item \textbf{Multiline text editor.} The compose body is a multiline editor
+        with cursor movement, selection, copy/paste, undo/redo, and scrolling.
+  \item \textbf{Small SMTP/POP3 server and thread pool.} The midterm version
+        also contained a custom SMTP/POP3 server and a generic thread pool. The
+        server source is retained in \texttt{src/archive/server.c} for
+        reference; the final client is tested against a standard local server.
+\end{itemize}
+
+% -------------------------------------------------
+\section{Analysis}
+% -------------------------------------------------
+
+\subsection{SMTP behaviour}
+
+SMTP is a line-oriented request/response protocol. After connecting, the server
+sends a \texttt{220} greeting. The client identifies itself with \texttt{EHLO},
+authenticates with \texttt{AUTH PLAIN} when the server requires it, announces the
+sender with \texttt{MAIL FROM}, announces each recipient with \texttt{RCPT TO},
+and starts the message body with \texttt{DATA}. The server answers \texttt{354}
+and then expects the message text terminated by a line containing a single dot.
+The client ends the session with \texttt{QUIT}.
+
+SMTP replies may be multi-line. Lines in a multi-line reply use a hyphen after
+the three-digit code (for example \texttt{250-...}) and the final line uses a
+space (\texttt{250 ...}). A client that reads only one line after \texttt{EHLO}
+can leave the remaining reply lines in the socket and misinterpret the next
+response. The implementation therefore has a dedicated SMTP reply reader that
+keeps reading until a final line is seen.
+
+\subsection{POP3 behaviour}
+
+POP3 has three states: authorization, transaction, and update. The client first
+sends \texttt{USER} and \texttt{PASS}. After a successful login it enters the
+transaction state and can use \texttt{STAT}, \texttt{LIST}, \texttt{UIDL},
+\texttt{RETR}, and \texttt{DELE}. \texttt{QUIT} enters the update state and
+commits pending deletions.
+
+Multi-line POP3 responses start with a status line and end with the five-byte
+sequence \texttt{CRLF.CRLF}. A message line that itself begins with a dot is
+byte-stuffed by the server with an extra dot; the client must remove that extra
+dot. The terminating dot line is not part of the message.
+
+The original client retrieved only the selected message with \texttt{RETR} and
+kept the message list in memory. That made the UI depend on a live connection.
+The final design instead performs a batch synchronisation: it obtains the
+message numbers and sizes with \texttt{LIST}, obtains stable identifiers with
+\texttt{UIDL} when available, retrieves every message that is not already in the
+local cache, and stores the result in SQLite. The last successful synchronisation
+time is shown in the UI.
+
+\subsection{TCP byte-stream handling}
+
+TCP does not preserve message boundaries. One \texttt{recv} call may return part
+of a line, several lines, or an arbitrary part of a multi-line response. The
+helper functions therefore accumulate bytes in a buffer and check for the
+protocol terminators:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \texttt{recv\_until\_crlf\_tls} reads until the buffer ends with CRLF.
+  \item \texttt{recv\_until\_dot\_crlf\_tls\_ex} continues a multi-line POP3
+        response until the buffer ends with \texttt{.\textbackslash r\textbackslash n}.
+  \item \texttt{recv\_smtp\_reply\_tls} consumes all complete SMTP reply lines
+        and keeps reading while the current reply is continued with a hyphen.
+\end{itemize}
+
+The receive buffer is allocated once per client context. The code checks for
+buffer exhaustion and reports a protocol error instead of writing past the end.
+
+\subsection{Message parsing and composition}
+
+An Internet Message Format message consists of header lines, a blank line, and a
+body. The client extracts the \texttt{From}, \texttt{Subject}, and \texttt{Date}
+headers for the message list and stores the body separately for the reader pane.
+Header matching is case-insensitive. The compose path performs the inverse
+operation: it builds a standard header block, converts line endings to CRLF,
+byte-stuffs body lines that start with a dot, and appends the terminating
+\texttt{.\textbackslash r\textbackslash n}.
+
+\subsection{Local storage and caching}
+
+The cache is keyed by the account (the full email address) and the POP3
+\texttt{UIDL}. This allows the same database to hold mail for several accounts
+without mixing them. A refresh marks all cached rows for the account as stale,
+then clears the stale flag for messages that are found on the server. Rows that
+remain stale are deleted. If the server does not support \texttt{UIDL}, the
+client clears the account cache and re-downloads all messages, because POP3
+message numbers can change after deletions.
+
+\subsection{Failure cases}
+
+The implementation accounts for the following common failures:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item wrong username or password;
+  \item server not reachable or connection refused;
+  \item TLS handshake failure;
+  \item malformed or unexpected protocol replies;
+  \item a missing or truncated multi-line terminator;
+  \item rejected \texttt{DELE} or \texttt{RETR} commands;
+  \item empty or invalid compose input;
+  \item SQLite lock contention, handled with a busy timeout.
+\end{itemize}
+
+\subsection{Test server}
+
+The final client was tested against a local Stalwart server. This is suitable for
+the project because the client still performs all SMTP and POP3 protocol work
+itself; Stalwart only provides standards-compliant endpoints. A local server
+also makes the demonstration reproducible and avoids dependence on an external
+network. The earlier custom server in \texttt{src/archive/server.c} was useful
+during the midterm for testing the plaintext protocol paths, but it is not part
+of the final build.
+
+% -------------------------------------------------
+\section{Design}
+% -------------------------------------------------
+
+\subsection{Overall architecture}
+
+The program is a single C translation unit assembled by a unity build. The main
+modules are:
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}p{0.24\linewidth}p{0.68\linewidth}@{}}
+\toprule
+Module & Responsibility \\
+\midrule
+\texttt{base} & Arena allocator, length-based \texttt{String8}, string lists, logging, file helpers. \\
+\texttt{config} & Parse the key/value configuration file. \\
+\texttt{network} & Sockets, TLS setup, CRLF and multi-line receive helpers, send helpers. \\
+\texttt{smtp} & SMTP commands, replies, reply codes, and the old server-side command parser. \\
+\texttt{pop3} & POP3 response checking, command round-trips, multi-line helper, old server-side parser. \\
+\texttt{imf} & Date formatting, message composition, CRLF conversion, dot-stuffing. \\
+\texttt{db} & SQLite client cache and the legacy server-side mail tables. \\
+\texttt{async} & Worker thread, job queue, completion queue, per-job result arenas. \\
+\texttt{action} & Authentication, refresh, compose, and delete actions. \\
+\texttt{gui} & Clay/raylib screens, notifications, and user interaction. \\
+\texttt{text\_input} & Single-line and multiline text fields based on \texttt{stb\_textedit}. \\
+\texttt{cli} & Legacy terminal interface retained for reference. \\
+\bottomrule
+\end{tabular}
+\caption{Module decomposition.}
+\end{table}
+
+The user interface is a desktop application. Clay produces a render command
+array and a small raylib renderer draws it. The text fields are drawn by a
+custom \texttt{TextInput} component after the Clay render pass, so the field
+background can remain part of the Clay layout while the editable text and cursor
+are handled by \texttt{stb\_textedit}.
+
+\subsection{Data flow}
+
+The main flows are:
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Startup.} Read the configuration, open the SQLite database,
+        create the asynchronous subsystem and text fields, connect to the POP3
+        server, and perform the TLS handshake and greeting.
+  \item \textbf{Login.} The UI copies the username and password into the client
+        context and submits an authentication job. The worker sends
+        \texttt{USER} and \texttt{PASS}. On success the UI switches to the inbox
+        and submits a refresh.
+  \item \textbf{Refresh.} The worker sends \texttt{LIST}, optionally
+        \texttt{UIDL}, then \texttt{RETR} for messages that are not cached. It
+        updates SQLite and returns a summary array to the UI. The UI copies the
+        summaries into its own arena and displays the new last-refresh time.
+  \item \textbf{Message selection.} The UI reads the body from SQLite. No
+        network operation is performed.
+  \item \textbf{Compose.} The UI copies the recipients, subject, and body into a
+        stable buffer and submits a compose job. The worker opens a separate
+        SMTP connection, authenticates, sends the message, and closes it. On
+        success the UI returns to the inbox and refreshes.
+  \item \textbf{Delete.} The worker sends \texttt{DELE} for the selected message
+        and then \texttt{QUIT}, which commits the deletion. The cached row is
+        removed and the client reconnects for the next refresh.
+\end{enumerate}
+
+\subsection{Asynchronous design}
+
+A single worker thread executes network jobs. The UI submits jobs through
+\texttt{async\_submit}; completed jobs are moved to a completion queue and are
+consumed by \texttt{async\_poll} on the UI thread. This gives a simple
+producer/consumer design without locking the render loop.
+
+Each job owns a separate result arena. The worker makes the current job's arena
+available through \texttt{async\_result\_arena()}, and the arena is released only
+after the completion callback has run. This fixes an important lifetime problem:
+if all jobs shared one temporary arena, a later job that was still running could
+invalidate an earlier job's result while the UI was processing it.
+
+The context also contains a \texttt{pending\_ops} counter. Buttons that start an
+operation are disabled while the counter is non-zero, which prevents accidental
+duplicate refreshes or deletes. The inbox remains readable during a refresh,
+because selection is a local database read.
+
+\subsection{Database schema}
+
+Table~\ref{tab:db} shows the client-side cache. The account string is the full
+email address used at login, and \texttt{uid} is the POP3 \texttt{UIDL} value
+when available.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}p{0.26\linewidth}p{0.64\linewidth}@{}}
+\toprule
+Column & Meaning \\
+\midrule
+\texttt{account} & Account (email address) that owns the message. \\
+\texttt{uid} & POP3 UIDL, or the message number when UIDL is unavailable. \\
+\texttt{message\_number} & Latest POP3 message number, used for \texttt{RETR}/\texttt{DELE}. \\
+\texttt{sender}, \texttt{subject}, \texttt{date} & Parsed headers shown in the inbox. \\
+\texttt{octets} & Size reported by POP3 \texttt{LIST}. \\
+\texttt{mail} & Complete retrieved message after POP3 unescaping. \\
+\texttt{body} & Extracted body used by the reader pane. \\
+\texttt{stale} & Temporary flag used during synchronisation. \\
+\bottomrule
+\end{tabular}
+\caption{Main columns of the \texttt{client\_mails} table.}
+\label{tab:db}
+\end{table}
+
+A second table, \texttt{client\_state}, stores the last refresh timestamp for
+each account. The unique key \texttt{(account, uid)} lets the cache update an
+existing message without duplicating it.
+
+\subsection{User-interface states}
+
+The GUI has three main states: login, inbox, and compose. The inbox is split into
+a scrollable message list and a scrollable message reader. The header shows the
+account, the last refresh time, and the refresh/compose/delete actions.
+Notifications are floating elements at the lower-left corner and expire after a
+few seconds.
+
+% -------------------------------------------------
+\section{Development and Implementation}
+% -------------------------------------------------
+
+\subsection{Environment and build}
+
+The project was developed on Linux and compiled with GCC. The main dependencies
+are:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item C standard library and POSIX socket API;
+  \item OpenSSL for TLS;
+  \item SQLite 3 for persistence;
+  \item raylib 5.5 for the window and drawing;
+  \item Clay for immediate-mode layout;
+  \item \texttt{stb\_textedit} for text editing.
+\end{itemize}
+
+The project uses a unity build: \texttt{src/client.c} includes the module
+headers and the corresponding \texttt{.c} files. This keeps the build fast and
+makes the small base library easy to use without a separate linking step. In the
+original prototype the debug build took about 675~ms and the \texttt{-O3} build
+about 4.5~s. The build script checks for the raylib static library and compiles
+the client:
+
+\begin{lstlisting}[language=bash,caption={Build commands.}]
+./build.sh
+# resulting binary
+./build/client test.config
+\end{lstlisting}
+
+The main source layout is compact because all modules are compiled into one
+translation unit:
+
+\begin{lstlisting}[caption={Main source layout.}]
+src/
+  base/          arena allocator, String8, logging
+  gui/           Clay screens, notifications, layout
+  third_party/   raylib, Clay, stb_textedit
+  action.c       auth / refresh / compose / delete jobs
+  async.c        worker, job queue, completion queue
+  client.c       entry point and unity build
+  config.c       key/value configuration parser
+  db.c           SQLite cache and legacy server tables
+  imf.c          message composition and dot-stuffing
+  network.c      sockets, TLS, CRLF and reply readers
+  pop3.c         POP3 helpers and legacy server parser
+  smtp.c         SMTP commands, replies and legacy server parser
+  text_input.c   single-line and multiline editor
+  archive/       deprecated custom server from the midterm
+\end{lstlisting}
+
+\subsection{Core data structures}
+
+The base layer uses arenas instead of per-object \texttt{malloc}. An
+\texttt{Arena} reserves a large virtual region and commits pages as needed. A
+temporary arena is obtained with \texttt{arena\_scratch\_get} and released with
+\texttt{arena\_scratch\_release}. Strings are length-based:
+
+\begin{lstlisting}[language=C,caption={Length-based string and scratch arena.}]
+typedef struct {
+  u8* str;
+  u64 size;
+} String8;
+
+fn String8 str8f(Arena* arena, char* fmt, ...);
+fn String8 str8_copy(Arena* arena, String8 s);
+
+Temp scratch = arena_scratch_get(0, 0);
+String8 command = str8f(scratch.arena, "RETR %lu\r\n", number);
+arena_scratch_release(scratch);
+\end{lstlisting}
+
+This keeps allocation explicit and avoids per-object \texttt{malloc} in the
+core protocol and UI code; third-party libraries such as raylib and Clay still
+allocate internally. The client context owns the connection, configuration,
+database handle, asynchronous subsystem, UI state, cached mail summaries, and the
+text fields. The main cache summary structure is:
+
+\begin{lstlisting}[language=C,caption={Cached mail summary.}]
+typedef struct DB_MailSummary {
+  u64 message_number;
+  String8 uid;
+  String8 sender;
+  String8 subject;
+  String8 date;
+  u64 octets;
+} DB_MailSummary;
+\end{lstlisting}
+
+\subsection{POP3 implementation}
+
+The POP3 helper sends a command, reads the status line, checks whether it is
+\texttt{+OK} or \texttt{-ERR}, and then continues until the terminating dot when
+the reply is a successful multi-line reply. This makes optional commands such as
+\texttt{UIDL} safe: an unsupported command returns a single \texttt{-ERR} line
+and must not wait for a terminator that will never arrive.
+
+\begin{lstlisting}[language=C,caption={POP3 command with a multi-line reply.}]
+fn POP3_Result pop3_send_and_multiline_ok_tls(SSL* ssl, String8 cmd,
+                                              String8* buf) {
+  POP3_Result out = {0};
+  out.ok = true;
+
+  if (send_all_tls(ssl, cmd).status != Net_Status_Ok) {
+    out.ok = false;
+    return out;
+  }
+
+  // Read the status line first. An -ERR reply is one line only.
+  if (recv_until_crlf_tls(ssl, buf).status != Net_Status_Ok) {
+    out.ok = false;
+    return out;
+  }
+
+  out = pop3_is_response_ok(*buf);
+  if (!out.ok || out.reply == POP3_Err)
+    return out;
+
+  // The first recv may already contain the complete reply.
+  if (!(buf->size >= 3 && buf->str[buf->size - 3] == '.' &&
+        buf->str[buf->size - 2] == '\r' &&
+        buf->str[buf->size - 1] == '\n')) {
+    if (recv_until_dot_crlf_tls_ex(ssl, buf, buf->size).status !=
+        Net_Status_Ok) {
+      out.ok = false;
+    }
+  }
+  return out;
+}
+\end{lstlisting}
+
+The refresh action is the main batch operation. Its logic is summarised below:
+
+\begin{lstlisting}[language=C,caption={Batch refresh logic (simplified).}]
+// 1. LIST -> message numbers and sizes
+// 2. UIDL -> stable identifiers when supported
+// 3. for each message:
+//      if cached: touch the row (message number / octets)
+//      else:     RETR, unescape, parse headers, INSERT into SQLite
+// 4. delete rows that remained stale
+// 5. read summaries and update last_refresh
+\end{lstlisting}
+
+Byte-stuffing is removed before a message is stored. The two-character CRLF
+sequence is kept as the logical line separator, while the UI later removes the
+\texttt{\textbackslash r} characters because Clay text uses \texttt{\textbackslash n}
+for line breaks.
+
+\subsection{SMTP and message composition}
+
+The compose path opens a new SMTP connection instead of reusing the POP3
+connection. After the greeting it sends \texttt{EHLO}, authenticates with
+\texttt{AUTH PLAIN}, sends the envelope, then the message body. The reply reader
+handles multi-line replies:
+
+\begin{lstlisting}[language=C,caption={Reading a complete SMTP reply.}]
+fn Net_Result recv_smtp_reply_tls(SSL* ssl, String8* buf) {
+  buf->size = 0;
+  u64 scan = 0;
+
+  for (;;) {
+    for (;;) {
+      String8 rest = str8_substr(*buf, r1u64(scan, buf->size));
+      u64 pos = str8_find(rest, CRLF);
+      if (pos == rest.size)
+        break;
+
+      u64 line_start = scan;
+      u64 line_end = scan + pos;
+      scan = line_end + CRLF.size;
+
+      b32 continued =
+          (line_end - line_start >= 4) &&
+          buf->str[line_start + 3] == '-';
+      if (!continued)
+        return out;
+    }
+    // receive more bytes and append to buf
+  }
+}
+\end{lstlisting}
+
+Message construction converts the editor's LF newlines to CRLF, prefixes a dot
+to body lines beginning with a dot, and appends the SMTP terminator. A subject
+header is included when the subject field is non-empty.
+
+\subsection{Asynchronous result arenas}
+
+The most important implementation change in the asynchronous layer is the
+per-job result arena. Each submitted job gets an arena; the worker exposes it
+while running the work function; the UI callback may read every string allocated
+in it; the arena is released only after the callback returns.
+
+\begin{lstlisting}[language=C,caption={Per-job result lifetime.}]
+async_worker_arena = job->result_arena;
+job->result = job->work_fn(job->user_data);
+async_worker_arena = 0;
+
+// later, on the UI thread:
+job->complete_fn(job->result, job->user_data);
+if (job->free_fn)
+  job->free_fn(job->result);
+arena_release(job->result_arena);
+\end{lstlisting}
+
+This is deliberately simpler than a general-purpose future or thread pool. The
+application only needs one network operation at a time, so a single worker also
+makes the network state (the POP3 session and shared receive buffer) easy to
+reason about.
+
+\subsection{GUI and multiline text input}
+
+The GUI supports:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item login with notifications for authentication success or failure;
+  \item a password field masked by default with a Show/Hide visibility toggle;
+  \item an inbox list with sender, subject, date, and selection highlighting;
+  \item a reader pane that displays the cached message body;
+  \item a compose window with To, Subject, and a multiline body;
+  \item refresh, compose, and delete buttons with a busy state;
+  \item a last-refresh indicator and transient notifications.
+\end{itemize}
+
+The text input component was extended with a multiline mode. It uses
+\texttt{stb\_textedit} for editing and implements row-based layout for display.
+Rows end at \texttt{\textbackslash n}, the newline itself has zero width, and the
+component keeps separate horizontal and vertical scroll offsets so the cursor
+stays visible. Enter inserts a newline only in multiline fields; single-line
+fields ignore it. Clipboard text is normalised from CRLF or CR to LF before it is
+inserted. The same component has a mask mode for password fields: display widths
+are computed from the mask character, so cursor placement and selection remain
+aligned. The Show/Hide button changes only the rendering; the buffer always keeps
+the real password so authentication can use it.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.92\linewidth]{images/compose.png}
+  \caption{Compose window with the multiline message editor.}
+  \label{fig:compose}
+\end{figure}
+
+\subsection{Logging and error handling}
+
+The logging layer is inherited from the earlier prototype. It records
+information, warnings, and user-facing errors. Network helpers report the
+failing operation and, where available, the OpenSSL error string. The UI also
+receives short notifications from asynchronous completions, so a failure does
+not leave the user on a blank screen. The database sets a busy timeout and WAL
+mode so a refresh and a reader query do not immediately fail with a lock error.
+
+The project still has some deliberate simplifications. Passwords are entered at
+runtime and are not written to the configuration file, but the verbose network
+log can contain protocol commands. A production client would redact or disable
+logging of authentication commands by default.
+
+% -------------------------------------------------
+\section{System Deployment, Startup, and Use}
+% -------------------------------------------------
+
+\subsection{Configuration}
+
+The client reads a simple key/value configuration file. A typical demonstration
+configuration is shown below. It contains no password: credentials are entered
+in the login screen.
+
+\begin{lstlisting}[language=bash,caption={Example client configuration.}]
+address   = 127.0.0.1
+smtp_port = 465
+pop3_port = 995
+db_path   = /tmp/mail-c-demo.db
+log_path  = /tmp/mail-c-demo.log
+mail_domain = example.test
+\end{lstlisting}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}p{0.24\linewidth}p{0.62\linewidth}@{}}
+\toprule
+Key & Meaning \\
+\midrule
+\texttt{address} & Server host name or address. \\
+\texttt{smtp\_port} & SMTP port. The demonstration uses an implicit-TLS port. \\
+\texttt{pop3\_port} & POP3 port. The demonstration uses an implicit-TLS port. \\
+\texttt{db\_path} & SQLite database file used for the local cache. \\
+\texttt{log\_path} & Log file for the application. \\
+\texttt{mail\_domain} & Optional default domain appended when the login name has no \texttt{@}. \\
+\bottomrule
+\end{tabular}
+\caption{Client configuration keys.}
+\end{table}
+
+\subsection{Build and start}
+
+The build script attempts to use the raylib static library already present in the
+source tree. If it is missing, raylib is built first. The client is then compiled
+as a single translation unit.
+
+\begin{lstlisting}[language=bash,caption={Build and run.}]
+./build.sh
+./build/client test.config
+\end{lstlisting}
+
+The test server must already be running. In the demonstration environment a
+local Stalwart instance provides SMTP on port 465 and POP3 on port 995, both with
+implicit TLS. The test account must exist on that server; this report does not
+contain real credentials.
+
+\subsection{Using the client}
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item Start the client and enter the account name and password.
+  \item Press \textbf{Sign in}. The POP3 connection is authenticated and the
+        initial refresh starts automatically.
+  \item The inbox appears with the cached messages and the last refresh time.
+  \item Click a message to read it. The body is loaded from SQLite.
+  \item Press \textbf{Refresh} to synchronise again. Only messages missing from
+        the cache are retrieved.
+  \item Press \textbf{Compose}, fill in the recipient, subject, and body, then
+        press \textbf{Send}. The message is transferred over SMTP and the inbox
+        is refreshed.
+  \item Select a message and press \textbf{Delete}. The client sends
+        \texttt{DELE}, commits with \texttt{QUIT}, removes the cached row, and
+        refreshes the inbox.
+\end{enumerate}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.92\linewidth]{images/login.png}
+  \caption{Login screen. No credentials are stored in the report.}
+  \label{fig:login}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.92\linewidth]{images/inbox.png}
+  \caption{Inbox after a batch refresh. Three test messages are cached and the
+  selected message is displayed from SQLite.}
+  \label{fig:inbox}
+\end{figure}
+
+% -------------------------------------------------
+\section{System Test}
+% -------------------------------------------------
+
+\subsection{Test environment}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}p{0.26\linewidth}p{0.62\linewidth}@{}}
+\toprule
+Item & Value \\
+\midrule
+Operating system & Linux, X11 virtual display during automated screenshots \\
+Compiler & GCC with \texttt{-Wall -Werror} \\
+Server & Local Stalwart instance \\
+Protocols & SMTP over TLS (465), POP3 over TLS (995) \\
+Client build & \texttt{build/client} \\
+\bottomrule
+\end{tabular}
+\caption{System-test environment.}
+\end{table}
+
+\subsection{Normal cases}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}p{0.06\linewidth}p{0.29\linewidth}p{0.28\linewidth}p{0.25\linewidth}@{}}
+\toprule
+ID & Test & Expected result & Observed result \\
+\midrule
+N1 & Connect, perform TLS handshake, send POP3 \texttt{USER}/\texttt{PASS} & Authenticated session; inbox shown & Passed \\
+N2 & Send three plain-text messages with different subjects & Three messages accepted by SMTP & Passed; server reported three messages on POP3 \texttt{STAT} \\
+N3 & Refresh inbox & \texttt{LIST}, \texttt{UIDL}, and missing \texttt{RETR}s complete; summaries appear & Passed \\
+N4 & Select a message & Body displayed from SQLite without \texttt{RETR} & Passed \\
+N5 & Restart client and log in again & Cached summaries still available and refresh is incremental & Passed; cache survives restart \\
+N6 & Delete selected message & \texttt{DELE}+\texttt{QUIT}; message removed after refresh & Passed \\
+N7 & Compose multiline body & Newlines preserved; LF converted to CRLF; message delivered & Passed \\
+N8 & Refresh again with no new mail & Small refresh; no duplicate messages & Passed; UIDL prevents re-download \\
+\bottomrule
+\end{tabular}
+\caption{Normal test cases.}
+\end{table}
+
+Figure~\ref{fig:inbox} shows the inbox after three successful sends. The three
+test messages are visible in the list, and the selected message body is loaded
+from the local cache.
+
+\subsection{Error cases}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}p{0.06\linewidth}p{0.30\linewidth}p{0.31\linewidth}p{0.21\linewidth}@{}}
+\toprule
+ID & Test & Expected result & Observed result \\
+\midrule
+E1 & Wrong password & Authentication notification; remain on login screen & Passed \\
+E2 & POP3 port 9999 (no listener) & Connection refused; clean shutdown with log entry & Passed \\
+E3 & Compose with empty recipient & Submission blocked with a notification & Passed \\
+E4 & Delete without a selection & Delete action disabled & Passed \\
+E5 & Unexpected POP3 status line & Response predicate reports a protocol error & Handled by code path \\
+E6 & Concurrent SQLite access & Writer waits instead of losing the update & Busy timeout configured \\
+\bottomrule
+\end{tabular}
+\caption{Error handling tests.}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.92\linewidth]{images/error-wrong-password.png}
+  \caption{Wrong-password error. The password field is masked by default.}
+  \label{fig:wrongpass}
+\end{figure}
+
+The connection-refused test produced the following log tail:
+
+\begin{lstlisting}[caption={Unavailable-server output.}]
+[INFO] at connect: Connection refused
+
+[ERROR] failed to connect
+\end{lstlisting}
+
+\subsection{Local-storage verification}
+
+After the refresh, the three messages were visible in SQLite. A query that does
+not touch credentials is shown below:
+
+\begin{lstlisting}[caption={Cached mail rows after the normal test.}]
+sqlite> SELECT account, message_number, subject, octets
+   ...> FROM client_mails ORDER BY message_number DESC;
+admin@example.test|3|Test message 3|1084
+admin@example.test|2|Test message 2|1084
+admin@example.test|1|Test message 1|1084
+
+sqlite> SELECT account, last_refresh FROM client_state;
+admin@example.test|1794740515
+\end{lstlisting}
+
+This confirms that the inbox can be reconstructed from disk and that the last
+refresh is persisted across runs.
+
+% -------------------------------------------------
+\section{Performance}
+% -------------------------------------------------
+
+The measurements below were taken on the local test server with TLS enabled and
+small plain-text messages (about 1 KB each). Each value is the mean of three
+runs. They are intended to show the order of magnitude, not to be a benchmark on
+a wide-area network.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}p{0.46\linewidth}p{0.20\linewidth}p{0.24\linewidth}@{}}
+\toprule
+Operation & Mean time & Notes \\
+\midrule
+POP3 TLS login + \texttt{LIST} + 3$\times$\texttt{RETR} & 0.030 s & Includes TLS handshake on localhost \\
+SMTP TLS connect + \texttt{AUTH} + one send & 0.029 s & Includes TLS handshake and \texttt{QUIT} \\
+SQLite cached-body read & 0.002 s & Local database query \\
+Message selection in the GUI & one frame & 60 FPS render loop; no network I/O \\
+\bottomrule
+\end{tabular}
+\caption{Approximate normal-operation timings.}
+\end{table}
+
+The dominant cost is the TLS handshake, which is paid once per connection. Batch
+refresh removes the previous per-message latency from the user's critical path:
+once the inbox is cached, selecting a message does not touch the network at all.
+The asynchronous worker also keeps the render loop responsive while a refresh or
+send is in progress.
+
+No stress or load test was performed because the project targets a single
+account and a small mailbox. A larger mailbox would mainly increase the number
+of \texttt{RETR} round-trips during the first refresh; subsequent refreshes only
+retrieve messages whose UIDLs are not yet in the cache. The shared receive buffer
+is sized for a single message, so very large individual messages would require a
+larger buffer or a streaming receive path.
+
+% -------------------------------------------------
+\section{Summary or Conclusions}
+% -------------------------------------------------
+
+This project produced a working lightweight email client that speaks SMTP and
+POP3 directly over TCP, with optional TLS, a desktop GUI, asynchronous
+operations, and a SQLite-backed offline cache. The client can authenticate,
+send plain-text mail, retrieve all missing messages in a batch, display cached
+mail without a network request, delete messages, and compose multiline messages.
+
+The main technical lessons were:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item TCP is a byte stream, so application-level framing is essential. CRLF
+        handling and multi-line reply terminators were the most error-prone
+        parts of the network layer.
+  \item SMTP and POP3 look similar at first but have different reply shapes.
+        SMTP multi-line replies use hyphen continuation, while POP3 multi-line
+        replies end with a dot line. A generic ``read one line'' helper is not
+        enough.
+  \item POP3 message numbers are not stable identities. Using \texttt{UIDL} for
+        the cache and message numbers only for the current session makes the
+        cache robust across deletions.
+  \item Asynchronous UI work needs explicit result ownership. Per-job arenas
+        removed a class of use-after-free bugs that a shared temporary arena
+        would have introduced.
+  \item Multiline text editing is more than accepting newline characters: row
+        layout, cursor placement, selection, scrolling, and clipboard
+        normalisation all have to agree with the editor state.
+\end{itemize}
+
+The main problems encountered were the initial CRLF buffering logic, multi-line
+SMTP replies, the lifetime of asynchronous results, and keeping the POP3 session
+state consistent after a delete. These were solved with dedicated receive
+helpers, per-job result arenas, and a delete sequence that commits with
+\texttt{QUIT} before reconnecting. The midterm also exposed API-design problems
+in the original protocol layer; the final client gradually replaced repeated
+ad-hoc formatting with reusable command/reply helpers.
+
+The implementation still has limitations. It handles plain-text messages and
+does not decode MIME multipart bodies or attachments. It supports one active
+account per process, uses implicit TLS rather than STARTTLS, and has no OAuth
+support. The verbose log can contain authentication commands, so credentials
+should be redacted in a production build. The legacy custom server is retained
+for reference but is not part of the final build. Possible future work includes
+MIME parsing, address-book and search features, multiple simultaneous accounts,
+configurable network timeouts, proper log redaction, and a more complete server
+with IMF validation and state checks.
+
+% -------------------------------------------------
+\section{References}
+% -------------------------------------------------
+
+\begingroup
+\sloppy
+\begin{enumerate}[leftmargin=1.5em]
+  \item J. Klensin, ``Simple Mail Transfer Protocol,'' RFC 5321, October 2008.
+  \item J. Myers and M. Rose, ``Post Office Protocol -- Version 3,'' RFC 1939,
+        May 1996.
+  \item P. Resnick, ``Internet Message Format,'' RFC 5322, October 2008.
+  \item S. Josefsson, ``The Base16, Base32, and Base64 Data Encodings,''
+        RFC 4648, October 2006.
+  \item E. Rescorla, ``The Transport Layer Security (TLS) Protocol Version 1.3,''
+        RFC 8446, August 2018.
+  \item SQLite Documentation, \url{https://www.sqlite.org/docs.html}.
+  \item OpenSSL Documentation, \url{https://docs.openssl.org/}.
+  \item raylib Documentation, \url{https://www.raylib.com/}.
+  \item Clay Documentation, \url{https://github.com/nicbarker/clay}.
+  \item stb\_textedit, \url{https://github.com/nothings/stb}.
+  \item Stalwart Mail Server Documentation, \url{https://stalw.art/docs/}.
+  \item Ryan Fleury and the RAD Debugger project,
+        \url{https://github.com/EpicGames/raddebugger}.
+\end{enumerate}
+\endgroup
+
+% -------------------------------------------------
+\section{Comments}
+% -------------------------------------------------
+
+The course project was a useful opportunity to implement the protocols rather
+than call a library that hides them. The most valuable part was seeing how much
+of real network programming is really about framing, state, and error handling.
+For future course iterations, a short checklist of protocol edge cases
+(multi-line replies, partial reads, dot-stuffing, and stable message IDs) would
+help students avoid the same early mistakes.
+
+\end{document}

@@ -29,7 +29,10 @@ The client uses SMTP and POP3 protocol.
     - [x] RETR
     - [x] QUIT
 - [x] IMF construction
-- [ ] gui
+- [x] gui
+    - [x] asynchronous auth / refresh / compose / delete
+    - [x] POP3 batch sync cached per account in SQLite
+    - [x] multiline text editing
 
 ## HIGHLIGHTS
 - minimum dependencies (base lib)

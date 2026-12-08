@@ -37,8 +37,49 @@ void HandleClayErrors(Clay_ErrorData errorData) {
   printf("%s", errorData.errorText.chars);
 }
 
+fn void text_input_sync(TextInput* input, Clay_ElementId id) {
+  if (input == 0) {
+    return;
+  }
+
+  Clay_ElementData data = Clay_GetElementData(id);
+  if (!data.found) {
+    input->focused = false;
+    return;
+  }
+
+  Rectangle bounds = {
+      .x = data.boundingBox.x,
+      .y = data.boundingBox.y,
+      .width = data.boundingBox.width,
+      .height = data.boundingBox.height,
+  };
+
+  text_input_update(input, bounds);
+}
+
+fn void text_input_render(TextInput* input, Clay_ElementId id) {
+  if (input == 0) {
+    return;
+  }
+
+  Clay_ElementData data = Clay_GetElementData(id);
+  if (!data.found) {
+    return;
+  }
+
+  Rectangle bounds = {
+      .x = data.boundingBox.x,
+      .y = data.boundingBox.y,
+      .width = data.boundingBox.width,
+      .height = data.boundingBox.height,
+  };
+
+  text_input_draw(input, bounds);
+}
+
 int main(int argc, char** argv) {
-  Clay_Raylib_Initialize(1024, 768, "EggChat",
+  Clay_Raylib_Initialize(1024, 768, "mail-c",
                          FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIGHDPI |
                              FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT);
 
@@ -60,26 +101,52 @@ int main(int argc, char** argv) {
 
   Context ctx = {0};
   ctx.gui_state = GUI_State_Login;
+  ctx.perm_arena = perm_arena;
+  ctx.pop3_fd = -1;
+  ctx.selected_mail = -1;
   ctx.notif_arena = arena_alloc(MB(64), KB(64));
+  ctx.mail_arena = arena_alloc(MB(64), KB(64));
+  ctx.body_arena = arena_alloc(MB(64), KB(64));
+  ctx.compose_arena = arena_alloc(MB(16), KB(64));
+  strcpy(ctx.last_refresh_text, "Last refresh: never");
 
-  // Enable debugger
-  Clay_SetDebugModeEnabled(true);
+  // Debug overlay is handy during development; keep it behind a key so the
+  // released UI is uncluttered.
+  Clay_SetDebugModeEnabled(false);
 
   // async subsytem
   ctx.async = async_create();
 
   // text input initialization
-  TextInput username_input;
-  text_input_init(&username_input, font, 24.0f, 8.0f);
-  TextInput password_input;
-  text_input_init(&password_input, font, 24.0f, 8.0f);
+  TextInput login_username;
+  text_input_init(&login_username, font, 24.0f, 8.0f);
+  ctx.login_username_input = &login_username;
+
+  TextInput login_password;
+  text_input_init(&login_password, font, 24.0f, 8.0f);
+  text_input_set_mask(&login_password, true);
+  ctx.login_password_input = &login_password;
+
+  TextInput compose_to;
+  text_input_init(&compose_to, font, 20.0f, 8.0f);
+  ctx.compose_to_input = &compose_to;
+
+  TextInput compose_subject;
+  text_input_init(&compose_subject, font, 20.0f, 8.0f);
+  ctx.compose_subject_input = &compose_subject;
+
+  TextInput compose_body;
+  text_input_init(&compose_body, font, 20.0f, 8.0f);
+  text_input_set_multiline(&compose_body, true);
+  ctx.compose_body_input = &compose_body;
 
   if (argc != 2) {
-    fprintf(stderr, "Config file not provided\nusage: server <config file>\n");
+    fprintf(stderr, "Config file not provided\nusage: client <config file>\n");
     goto cleanup;
   }
 
   ctx.conf = config_from_file(perm_arena, str8_cstring(argv[1]));
+  ctx.db = db_open(ctx.conf.db_path);
 
   // initialization
   {
@@ -96,6 +163,7 @@ int main(int argc, char** argv) {
       goto cleanup;
     }
     ctx.pop3_ssl = ssl_result.ssl;
+    ctx.pop3_authenticated = false;
 
     // recv buffer
     String8 recv_buf = {.str = arena_push(perm_arena, RECV_CAP + 1, true),
@@ -116,6 +184,7 @@ int main(int argc, char** argv) {
   log_info(str8_lit("Server connection established.\n"));
 
   while (!WindowShouldClose()) {
+    notif_update(&ctx, GetFrameTime());
     async_poll(ctx.async, 0);
 
     // Set mouse cursor back
@@ -149,40 +218,50 @@ int main(int argc, char** argv) {
     case GUI_State_Menu:
       gui_menu(&ctx);
       break;
+    case GUI_State_Compose:
+      gui_compose(&ctx);
+      break;
     }
 
     renderCommands = Clay_EndLayout(GetFrameTime());
 
-    // text input handle
-    Clay_ElementData username_data =
-        Clay_GetElementData(CLAY_ID("username-input"));
-    Clay_ElementData password_data =
-        Clay_GetElementData(CLAY_ID("password-input"));
-
-    Rectangle username_bounds = (Rectangle){
-        username_data.boundingBox.x, username_data.boundingBox.y,
-        username_data.boundingBox.width, username_data.boundingBox.height};
-    Rectangle password_bounds = (Rectangle){
-        password_data.boundingBox.x, password_data.boundingBox.y,
-        password_data.boundingBox.width, password_data.boundingBox.height};
-
-    text_input_update(&username_input, username_bounds);
-    text_input_update(&password_input, password_bounds);
+    // Text input handling. Only fields that were laid out this frame are
+    // updated/drawn, so hidden screens cannot steal focus.
+    text_input_sync(ctx.login_username_input, CLAY_ID("username-input"));
+    text_input_sync(ctx.login_password_input, CLAY_ID("password-input"));
+    text_input_sync(ctx.compose_to_input, CLAY_ID("compose-to-input"));
+    text_input_sync(ctx.compose_subject_input, CLAY_ID("compose-subject-input"));
+    text_input_sync(ctx.compose_body_input, CLAY_ID("compose-body-input"));
 
     BeginDrawing();
     ClearBackground(BLACK);
     Clay_Raylib_Render(renderCommands, &font);
 
-    text_input_draw(&username_input, username_bounds);
-    text_input_draw(&password_input, password_bounds);
+    text_input_render(ctx.login_username_input, CLAY_ID("username-input"));
+    text_input_render(ctx.login_password_input, CLAY_ID("password-input"));
+    text_input_render(ctx.compose_to_input, CLAY_ID("compose-to-input"));
+    text_input_render(ctx.compose_subject_input,
+                      CLAY_ID("compose-subject-input"));
+    text_input_render(ctx.compose_body_input, CLAY_ID("compose-body-input"));
 
     EndDrawing();
   }
-  Clay_Raylib_Close();
 
 cleanup:;
+  if (ctx.async) {
+    async_destroy(ctx.async);
+  }
+  act_pop3_close(&ctx);
+  if (ctx.db) {
+    sqlite3_close(ctx.db);
+  }
+
+  Clay_Raylib_Close();
+
   LogScopeResult log = log_scope_end(perm_arena, LogMsgKind_All);
-  append_data_to_file_path(ctx.conf.log_path, log.string);
+  if (ctx.conf.log_path.size > 0) {
+    append_data_to_file_path(ctx.conf.log_path, log.string);
+  }
   printf("log created!\n");
   StrEvalPrint(ctx.conf.log_path);
   StrEvalPrint(log.string);

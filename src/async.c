@@ -1,5 +1,11 @@
 Arena* async_arena = 0;
-Temp async_temp = {};
+
+// Set by the worker while a job is executing. Work functions use this to
+// allocate their result. Each job owns its own arena so that jobs with
+// different lifetimes can never free each other's memory.
+static __thread Arena* async_worker_arena = 0;
+
+Arena* async_result_arena(void) { return async_worker_arena; }
 
 /* ---------------------------------------------------------
    Internal types
@@ -14,6 +20,9 @@ struct AsyncJob {
 
   void* user_data;
   void* result;
+
+  // Per-job arena holding the result and every string reachable from it.
+  Arena* result_arena;
 
   AsyncJob* next;
 };
@@ -115,7 +124,9 @@ static void* async_worker(void* arg) {
      *
      * This is where blocking network operations happen.
      */
+    async_worker_arena = job->result_arena;
     job->result = job->work_fn(job->user_data);
+    async_worker_arena = 0;
 
     /*
      * Publish the result for the UI thread.
@@ -182,11 +193,19 @@ bool async_submit(Async* async, AsyncWorkFn work_fn,
   job->complete_fn = complete_fn;
   job->free_fn = free_fn;
   job->user_data = user_data;
+  job->result = NULL;
+  job->next = NULL;
+  job->result_arena = arena_alloc(MB(16), KB(64));
+
+  if (!job->result_arena) {
+    return false;
+  }
 
   pthread_mutex_lock(&async->job_mutex);
 
   if (async->stopping) {
     pthread_mutex_unlock(&async->job_mutex);
+    arena_release(job->result_arena);
     return false;
   }
 
@@ -229,6 +248,9 @@ size_t async_poll(Async* async, size_t max_count) {
       job->free_fn(job->result);
     }
 
+    arena_release(job->result_arena);
+    job->result_arena = NULL;
+
     count++;
   }
 
@@ -268,6 +290,8 @@ void async_destroy(Async* async) {
     if (job->free_fn) {
       job->free_fn(job->result);
     }
+    arena_release(job->result_arena);
+    job->result_arena = NULL;
   }
 
   pthread_mutex_destroy(&async->completion_mutex);

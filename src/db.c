@@ -37,6 +37,36 @@ sqlite3* db_open(String8 path) {
                "  address TEXT"
                ")",
                NULL, NULL, NULL);
+
+  // Client-side cache. One row per message, scoped by account (the full email
+  // address used to log in). `uid` is the POP3 UIDL when the server supports
+  // it, otherwise the message number.
+  sqlite3_exec(db,
+               "CREATE TABLE IF NOT EXISTS client_mails ("
+               "  id             INTEGER PRIMARY KEY AUTOINCREMENT,"
+               "  account        TEXT NOT NULL,"
+               "  uid            TEXT NOT NULL,"
+               "  message_number INTEGER NOT NULL DEFAULT 0,"
+               "  sender         TEXT,"
+               "  subject        TEXT,"
+               "  date           TEXT,"
+               "  octets         INTEGER NOT NULL DEFAULT 0,"
+               "  mail           TEXT,"
+               "  body           TEXT,"
+               "  stale          INTEGER NOT NULL DEFAULT 0,"
+               "  UNIQUE(account, uid)"
+               ")",
+               NULL, NULL, NULL);
+  sqlite3_exec(db,
+               "CREATE INDEX IF NOT EXISTS client_mails_account_idx "
+               "ON client_mails(account)",
+               NULL, NULL, NULL);
+  sqlite3_exec(db,
+               "CREATE TABLE IF NOT EXISTS client_state ("
+               "  account      TEXT PRIMARY KEY,"
+               "  last_refresh INTEGER NOT NULL DEFAULT 0"
+               ")",
+               NULL, NULL, NULL);
   return db;
 }
 
@@ -230,6 +260,213 @@ i64Array db_get_array_mail_octets(Arena* arena, sqlite3* db, String8 recipient) 
   arena_scratch_release(scratch1);
   return res;
 }
+
+// ----- client mail cache ---------------------------------------------------
+
+fn void db_bind_text(sqlite3_stmt* st, int index, String8 string) {
+  if (string.str == 0) {
+    sqlite3_bind_text(st, index, "", 0, SQLITE_TRANSIENT);
+  } else {
+    sqlite3_bind_text(st, index, (char*)string.str, (int)string.size,
+                      SQLITE_TRANSIENT);
+  }
+}
+
+fn String8 db_column_string(Arena* arena, sqlite3_stmt* st, int column) {
+  const unsigned char* text = sqlite3_column_text(st, column);
+  if (text == 0) {
+    return (String8){0};
+  }
+  return str8_copy(arena, str8_cstring((char*)text));
+}
+
+void db_client_mark_all_stale(sqlite3* db, String8 account) {
+  sqlite3_stmt* st = 0;
+  sqlite3_prepare_v2(db,
+                     "UPDATE client_mails SET stale=1 WHERE account=?",
+                     -1, &st, NULL);
+  db_bind_text(st, 1, account);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+void db_client_delete_stale(sqlite3* db, String8 account) {
+  sqlite3_stmt* st = 0;
+  sqlite3_prepare_v2(db,
+                     "DELETE FROM client_mails WHERE account=? AND stale=1",
+                     -1, &st, NULL);
+  db_bind_text(st, 1, account);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+void db_client_clear_account(sqlite3* db, String8 account) {
+  sqlite3_stmt* st = 0;
+  sqlite3_prepare_v2(db, "DELETE FROM client_mails WHERE account=?", -1, &st,
+                     NULL);
+  db_bind_text(st, 1, account);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+b32 db_client_has_mail(sqlite3* db, String8 account, String8 uid) {
+  sqlite3_stmt* st = 0;
+  b32 found = 0;
+  sqlite3_prepare_v2(
+      db, "SELECT 1 FROM client_mails WHERE account=? AND uid=? LIMIT 1", -1,
+      &st, NULL);
+  db_bind_text(st, 1, account);
+  db_bind_text(st, 2, uid);
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    found = 1;
+  }
+  sqlite3_finalize(st);
+  return found;
+}
+
+void db_client_touch_mail(sqlite3* db, String8 account, String8 uid,
+                          u64 message_number, u64 octets) {
+  sqlite3_stmt* st = 0;
+  sqlite3_prepare_v2(db,
+                     "UPDATE client_mails SET message_number=?, octets=?, "
+                     "stale=0 WHERE account=? AND uid=?",
+                     -1, &st, NULL);
+  sqlite3_bind_int64(st, 1, (sqlite3_int64)message_number);
+  sqlite3_bind_int64(st, 2, (sqlite3_int64)octets);
+  db_bind_text(st, 3, account);
+  db_bind_text(st, 4, uid);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+void db_client_store_mail(sqlite3* db, String8 account, String8 uid,
+                          u64 message_number, String8 sender,
+                          String8 subject, String8 date, u64 octets,
+                          String8 mail, String8 body) {
+  sqlite3_stmt* st = 0;
+  sqlite3_prepare_v2(
+      db,
+      "INSERT OR REPLACE INTO client_mails "
+      "(account, uid, message_number, sender, subject, date, octets, mail, "
+      "body, stale) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+      -1, &st, NULL);
+  db_bind_text(st, 1, account);
+  db_bind_text(st, 2, uid);
+  sqlite3_bind_int64(st, 3, (sqlite3_int64)message_number);
+  db_bind_text(st, 4, sender);
+  db_bind_text(st, 5, subject);
+  db_bind_text(st, 6, date);
+  sqlite3_bind_int64(st, 7, (sqlite3_int64)octets);
+  db_bind_text(st, 8, mail);
+  db_bind_text(st, 9, body);
+  if (sqlite3_step(st) != SQLITE_DONE) {
+    log_user_errorf("[error] failed to cache mail: %s\n", sqlite3_errmsg(db));
+  }
+  sqlite3_finalize(st);
+}
+
+void db_client_delete_mail(sqlite3* db, String8 account, String8 uid) {
+  sqlite3_stmt* st = 0;
+  sqlite3_prepare_v2(db,
+                     "DELETE FROM client_mails WHERE account=? AND uid=?", -1,
+                     &st, NULL);
+  db_bind_text(st, 1, account);
+  db_bind_text(st, 2, uid);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+String8 db_client_get_mail(Arena* arena, sqlite3* db, String8 account,
+                           String8 uid) {
+  sqlite3_stmt* st = 0;
+  String8 result = {0};
+  sqlite3_prepare_v2(
+      db,
+      "SELECT CASE WHEN body IS NULL OR body='' THEN mail ELSE body END "
+      "FROM client_mails WHERE account=? AND uid=? LIMIT 1",
+      -1, &st, NULL);
+  db_bind_text(st, 1, account);
+  db_bind_text(st, 2, uid);
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    result = db_column_string(arena, st, 0);
+  }
+  sqlite3_finalize(st);
+  return result;
+}
+
+DB_MailSummaryArray db_client_get_mail_summaries(Arena* arena, sqlite3* db,
+                                                 String8 account) {
+  DB_MailSummaryArray result = {0};
+
+  {
+    sqlite3_stmt* st = 0;
+    sqlite3_prepare_v2(db,
+                       "SELECT COUNT(*) FROM client_mails WHERE account=?",
+                       -1, &st, NULL);
+    db_bind_text(st, 1, account);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+      result.count = (u64)sqlite3_column_int64(st, 0);
+    }
+    sqlite3_finalize(st);
+  }
+
+  if (result.count == 0) {
+    return result;
+  }
+
+  result.v = arena_push(arena, sizeof(DB_MailSummary) * result.count, 1);
+
+  sqlite3_stmt* st = 0;
+  sqlite3_prepare_v2(
+      db,
+      "SELECT uid, message_number, sender, subject, date, octets "
+      "FROM client_mails WHERE account=? ORDER BY message_number DESC",
+      -1, &st, NULL);
+  db_bind_text(st, 1, account);
+
+  u64 index = 0;
+  while (sqlite3_step(st) == SQLITE_ROW && index < result.count) {
+    DB_MailSummary* mail = &result.v[index++];
+    mail->uid = db_column_string(arena, st, 0);
+    mail->message_number = (u64)sqlite3_column_int64(st, 1);
+    mail->sender = db_column_string(arena, st, 2);
+    mail->subject = db_column_string(arena, st, 3);
+    mail->date = db_column_string(arena, st, 4);
+    mail->octets = (u64)sqlite3_column_int64(st, 5);
+  }
+  sqlite3_finalize(st);
+
+  result.count = index;
+  return result;
+}
+
+void db_client_set_last_refresh(sqlite3* db, String8 account, u64 timestamp) {
+  sqlite3_stmt* st = 0;
+  sqlite3_prepare_v2(db,
+                     "INSERT OR REPLACE INTO client_state "
+                     "(account, last_refresh) VALUES (?, ?)",
+                     -1, &st, NULL);
+  db_bind_text(st, 1, account);
+  sqlite3_bind_int64(st, 2, (sqlite3_int64)timestamp);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+u64 db_client_get_last_refresh(sqlite3* db, String8 account) {
+  sqlite3_stmt* st = 0;
+  u64 result = 0;
+  sqlite3_prepare_v2(
+      db, "SELECT last_refresh FROM client_state WHERE account=?", -1, &st,
+      NULL);
+  db_bind_text(st, 1, account);
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    result = (u64)sqlite3_column_int64(st, 0);
+  }
+  sqlite3_finalize(st);
+  return result;
+}
+
+// ----- server-side storage (deprecated server) -----------------------------
 
 i64Array db_get_array_mail_ids(Arena* arena, sqlite3* db, String8 recipient) {
   Temp scratch1 = arena_scratch_get(0, 0);

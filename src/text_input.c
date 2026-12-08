@@ -15,7 +15,8 @@
 #define STB_TEXTEDIT_GETWIDTH(obj, n, i)                                       \
   text_input_width(obj, (u8)(obj)->buffer[(n) + (i)])
 
-#define STB_TEXTEDIT_KEYTOTEXT(k) (((k) >= 32 && (k) <= 126) ? (k) : -1)
+#define STB_TEXTEDIT_KEYTOTEXT(k)                                              \
+  (((k) == '\n' || ((k) >= 32 && (k) <= 126)) ? (k) : -1)
 
 #define STB_TEXTEDIT_IS_SPACE(ch) char_is_space((u8)(ch))
 
@@ -57,6 +58,9 @@ fn bool text_input_key_pressed(int key) {
 }
 
 fn float text_input_text_top(TextInput* input, Rectangle bounds) {
+  if (input->multiline) {
+    return bounds.y + input->padding - input->scroll_y;
+  }
   return bounds.y + (bounds.height - input->font_size) * 0.5f;
 }
 
@@ -122,7 +126,19 @@ fn i32 text_input_insert(TextInput* input, int pos, const u8* chars,
 }
 
 // # layout functions
+fn u8 text_input_display_char(TextInput* input, u8 c) {
+  if (input->mask && c != '\n' && c != '\r') {
+    return '*';
+  }
+  return c;
+}
+
 fn float text_input_width(TextInput* input, u8 c) {
+  c = text_input_display_char(input, c);
+  if (c == '\n' || c == '\r') {
+    return 0.0f;
+  }
+
   char str[] = {(char)c, '\0'};
 
   return MeasureTextEx(input->font, str, input->font_size, 0).x;
@@ -134,10 +150,25 @@ fn void text_input_layout(StbTexteditRow* row, TextInput* input, int start) {
   row->ymin = 0;
   row->ymax = input->font_size;
   row->baseline_y_delta = input->font_size;
-  row->num_chars = input->size - start;
 
-  for (int i = 0; i < row->num_chars; ++i)
-    row->x1 += text_input_width(input, (u8)input->buffer[start + i]);
+  int end = start;
+  if (input->multiline) {
+    // A row ends after the newline so stb_textedit can advance to the next
+    // row. The newline itself has zero width.
+    while (end < input->size && input->buffer[end] != '\n') {
+      end += 1;
+    }
+    row->num_chars = end - start;
+    if (end < input->size && input->buffer[end] == '\n') {
+      row->num_chars += 1;
+    }
+  } else {
+    end = input->size;
+    row->num_chars = input->size - start;
+  }
+
+  for (int i = start; i < end; ++i)
+    row->x1 += text_input_width(input, (u8)input->buffer[i]);
 }
 
 // # public API
@@ -148,9 +179,23 @@ fn void text_input_init(TextInput* input, Font font, float font_size,
   input->font = font;
   input->font_size = font_size;
   input->padding = padding;
+  input->multiline = false;
 
   stb_textedit_initialize_state(&input->edit, 1); // single-line
   input->edit.row_count_per_page = 1;
+}
+
+fn void text_input_set_multiline(TextInput* input, bool multiline) {
+  input->multiline = multiline;
+
+  stb_textedit_initialize_state(&input->edit, multiline ? 0 : 1);
+  input->edit.row_count_per_page = multiline ? 8 : 1;
+  input->scroll_x = 0;
+  input->scroll_y = 0;
+}
+
+fn void text_input_set_mask(TextInput* input, bool mask) {
+  input->mask = mask;
 }
 
 fn void text_input_set_text(TextInput* input, const char* text) {
@@ -165,9 +210,10 @@ fn void text_input_set_text(TextInput* input, const char* text) {
   input->buffer[length] = '\0';
   input->size = length;
 
-  stb_textedit_initialize_state(&input->edit, 1);
-  input->edit.row_count_per_page = 1;
+  stb_textedit_initialize_state(&input->edit, input->multiline ? 0 : 1);
+  input->edit.row_count_per_page = input->multiline ? 8 : 1;
   input->scroll_x = 0;
+  input->scroll_y = 0;
 }
 
 fn const char* text_input_get_text(TextInput* input) { return input->buffer; }
@@ -242,8 +288,16 @@ fn void text_input_update(TextInput* input, Rectangle bounds) {
         for (int i = 0; clipboard[i] && count < available; ++i) {
           u8 c = (u8)clipboard[i];
 
-          if (c >= 32 && c <= 126)
+          if (input->multiline && c == '\r') {
+            // Normalize CRLF to a single newline.
+            if (clipboard[i + 1] == '\n')
+              continue;
+            filtered[count++] = '\n';
+          } else if (input->multiline && c == '\n') {
+            filtered[count++] = '\n';
+          } else if (c >= 32 && c <= 126) {
             filtered[count++] = c;
+          }
         }
 
         if (count > 0)
@@ -301,10 +355,20 @@ fn void text_input_update(TextInput* input, Rectangle bounds) {
 
   // Character input.
   int c;
+  bool inserted_newline = false;
 
   while ((c = GetCharPressed()) != 0) {
-    if (c >= 32 && c <= 126)
+    if (input->multiline && (c == '\n' || c == '\r')) {
+      stb_textedit_key(input, &input->edit, '\n');
+      inserted_newline = true;
+    } else if (c >= 32 && c <= 126) {
       stb_textedit_key(input, &input->edit, c);
+    }
+  }
+
+  if (input->multiline && !inserted_newline &&
+      (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))) {
+    stb_textedit_key(input, &input->edit, '\n');
   }
 }
 
@@ -319,47 +383,122 @@ fn void text_input_draw(TextInput* input, Rectangle bounds) {
   DrawRectangleRec(bounds, bg);
   DrawRectangleLinesEx(bounds, 1, border);
 
-  float text_y = text_input_text_top(input, bounds);
   float view_width = bounds.width - input->padding * 2.0f;
+  float view_height =
+      bounds.height - (input->multiline ? input->padding * 2.0f : 0.0f);
 
   if (view_width < 1.0f)
     view_width = 1.0f;
+  if (view_height < 1.0f)
+    view_height = 1.0f;
 
-  // Measure every glyph once so the cursor and scroll position can be
-  // computed before anything is drawn.
+  // Measure every glyph once so row widths, the cursor and the scroll offsets
+  // can be computed before anything is drawn.
   float widths[TEXT_INPUT_CAPACITY];
-  float total_width = 0.0f;
-  float cursor_x = 0.0f;
-
-  for (int i = 0; i < input->size; ++i) {
+  for (int i = 0; i < input->size; ++i)
     widths[i] = text_input_width(input, (u8)input->buffer[i]);
 
-    if (i == input->edit.cursor)
-      cursor_x = total_width;
+  int row_starts[TEXT_INPUT_CAPACITY];
+  float row_widths[TEXT_INPUT_CAPACITY];
+  int row_count = 0;
 
-    total_width += widths[i];
+  if (input->multiline) {
+    int start = 0;
+    for (;;) {
+      int end = start;
+      float width = 0.0f;
+
+      while (end < input->size && input->buffer[end] != '\n') {
+        width += widths[end];
+        end += 1;
+      }
+
+      row_starts[row_count] = start;
+      row_widths[row_count] = width;
+      row_count += 1;
+
+      if (end >= input->size)
+        break;
+      start = end + 1;
+    }
+  } else {
+    float total_width = 0.0f;
+    for (int i = 0; i < input->size; ++i)
+      total_width += widths[i];
+
+    row_starts[0] = 0;
+    row_widths[0] = total_width;
+    row_count = 1;
   }
 
-  if (input->edit.cursor >= input->size)
-    cursor_x = total_width;
+  int cursor = input->edit.cursor;
+  if (cursor < 0)
+    cursor = 0;
+  if (cursor > input->size)
+    cursor = input->size;
+
+  int cursor_row = row_count - 1;
+  int cursor_column = 0;
+
+  for (int row = 0; row < row_count; ++row) {
+    int row_limit = row + 1 < row_count ? row_starts[row + 1] : input->size + 1;
+    if (cursor >= row_starts[row] && cursor < row_limit) {
+      cursor_row = row;
+      break;
+    }
+  }
+
+  {
+    int content_end = cursor_row + 1 < row_count ? row_starts[cursor_row + 1] - 1
+                                                 : input->size;
+    int cursor_pos = cursor;
+    if (cursor_pos > content_end)
+      cursor_pos = content_end;
+    cursor_column = cursor_pos - row_starts[cursor_row];
+
+    if (cursor_column < 0)
+      cursor_column = 0;
+    if (cursor_column > content_end - row_starts[cursor_row])
+      cursor_column = content_end - row_starts[cursor_row];
+  }
+
+  float cursor_x = 0.0f;
+  for (int i = 0; i < cursor_column; ++i)
+    cursor_x += widths[row_starts[cursor_row] + i];
 
   // Keep the cursor inside the visible part of the field.
-  float max_scroll = total_width - view_width;
-
-  if (max_scroll < 0.0f)
-    max_scroll = 0.0f;
+  float row_width = row_widths[cursor_row];
+  float max_scroll_x = row_width - view_width;
+  if (max_scroll_x < 0.0f)
+    max_scroll_x = 0.0f;
 
   if (cursor_x - input->scroll_x > view_width)
     input->scroll_x = cursor_x - view_width;
-
   if (cursor_x < input->scroll_x)
     input->scroll_x = cursor_x;
-
-  if (input->scroll_x > max_scroll)
-    input->scroll_x = max_scroll;
-
+  if (input->scroll_x > max_scroll_x)
+    input->scroll_x = max_scroll_x;
   if (input->scroll_x < 0.0f)
     input->scroll_x = 0.0f;
+
+  if (input->multiline) {
+    float total_height = row_count * input->font_size;
+    float max_scroll_y = total_height - view_height;
+    if (max_scroll_y < 0.0f)
+      max_scroll_y = 0.0f;
+
+    float cursor_top = cursor_row * input->font_size;
+    if (cursor_top < input->scroll_y)
+      input->scroll_y = cursor_top;
+    if (cursor_top + input->font_size > input->scroll_y + view_height)
+      input->scroll_y = cursor_top + input->font_size - view_height;
+    if (input->scroll_y > max_scroll_y)
+      input->scroll_y = max_scroll_y;
+    if (input->scroll_y < 0.0f)
+      input->scroll_y = 0.0f;
+  } else {
+    input->scroll_y = 0.0f;
+  }
 
   int start = input->edit.select_start;
   int end = input->edit.select_end;
@@ -376,38 +515,48 @@ fn void text_input_draw(TextInput* input, Rectangle bounds) {
     end = input->size;
 
   int clip_x = (int)(bounds.x + input->padding);
-  int clip_y = (int)bounds.y;
+  int clip_y = (int)(bounds.y + (input->multiline ? input->padding : 0.0f));
   int clip_width = (int)(bounds.width - input->padding * 2.0f);
-  int clip_height = (int)bounds.height;
+  int clip_height =
+      (int)(bounds.height - (input->multiline ? input->padding * 2.0f : 0.0f));
 
   bool clipped = clip_width > 0 && clip_height > 0;
 
   if (clipped)
     BeginScissorMode(clip_x, clip_y, clip_width, clip_height);
 
-  float x = bounds.x + input->padding - input->scroll_x;
+  float text_x = bounds.x + input->padding - input->scroll_x;
+  float text_y = text_input_text_top(input, bounds);
 
-  for (int i = 0; i < input->size; ++i) {
-    if (i >= start && i < end) {
-      DrawRectangleRec((Rectangle){x, text_y, widths[i], input->font_size},
-                       (Color){65, 105, 180, 150});
+  for (int row = 0; row < row_count; ++row) {
+    int row_start = row_starts[row];
+    int row_end = row + 1 < row_count ? row_starts[row + 1] - 1 : input->size;
+    float y = text_y + row * input->font_size;
+    float x = text_x;
+
+    for (int i = row_start; i < row_end; ++i) {
+      if (i >= start && i < end) {
+        DrawRectangleRec((Rectangle){x, y, widths[i], input->font_size},
+                         (Color){65, 105, 180, 150});
+      }
+
+      char str[] = {
+          (char)text_input_display_char(input, (u8)input->buffer[i]), '\0'};
+
+      DrawTextEx(input->font, str, (Vector2){x, y}, input->font_size, 0,
+                 WHITE);
+
+      x += widths[i];
     }
-
-    char str[] = {input->buffer[i], '\0'};
-
-    DrawTextEx(input->font, str, (Vector2){x, text_y}, input->font_size, 0,
-               WHITE);
-
-    x += widths[i];
   }
 
   // Cursor.
   if (input->focused && ((int)(GetTime() * 2) % 2 == 0)) {
-    float cursor_screen_x =
-        bounds.x + input->padding - input->scroll_x + cursor_x;
+    float cursor_screen_x = text_x + cursor_x;
+    float cursor_screen_y = text_y + cursor_row * input->font_size;
 
-    DrawRectangle((int)cursor_screen_x, (int)text_y, 1, (int)input->font_size,
-                  WHITE);
+    DrawRectangle((int)cursor_screen_x, (int)cursor_screen_y, 1,
+                  (int)input->font_size, WHITE);
   }
 
   if (clipped)

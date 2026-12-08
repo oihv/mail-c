@@ -48,6 +48,45 @@ fn POP3_Result pop3_send_and_response_ok_tls(SSL* ssl, String8 cmd, String8* buf
   return pop3_is_response_ok(*buf);
 }
 
+fn POP3_Result pop3_send_and_multiline_ok_tls(SSL* ssl, String8 cmd,
+                                              String8* buf) {
+  POP3_Result out = {0};
+  out.ok = true;
+
+  if (send_all_tls(ssl, cmd).status != Net_Status_Ok) {
+    log_user_error(str8_lit("POP3 command hasn't been completely sent\n"));
+    out.ok = false;
+    return out;
+  }
+
+  // Read the status line first. This also makes optional commands such as UIDL
+  // safe: an -ERR reply is a single line and must not wait for ".\r\n".
+  if (recv_until_crlf_tls(ssl, buf).status != Net_Status_Ok) {
+    log_user_error(str8_lit("when receiving POP3 response\n"));
+    out.ok = false;
+    return out;
+  }
+
+  out = pop3_is_response_ok(*buf);
+  if (!out.ok || out.reply == POP3_Err) {
+    return out;
+  }
+
+  // The first receive may already contain the whole multi-line reply.
+  if (buf->size >= 3 && buf->str[buf->size - 3] == '.' &&
+      buf->str[buf->size - 2] == '\r' && buf->str[buf->size - 1] == '\n') {
+    return out;
+  }
+
+  if (recv_until_dot_crlf_tls_ex(ssl, buf, buf->size).status !=
+      Net_Status_Ok) {
+    log_user_error(str8_lit("when receiving POP3 multiline response\n"));
+    out.ok = false;
+  }
+
+  return out;
+}
+
 fn String8 pop3_process_line(Arena* arena, Session* state, String8 line) {
   Temp scratch = arena_scratch_get(0, 0);
   String8 reply;

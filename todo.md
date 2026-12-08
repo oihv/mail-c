@@ -1,0 +1,7 @@
+- [x] batch mail retrieval: LIST + UIDL + RETR all messages, cache per account in SQLite (db.h), show cached data and last refresh time in the UI
+- [x] finish GUI: async actions for auth, refresh, compose, delete
+    - [x] refresh
+    - [x] compose
+    - [x] delete message
+    - [x] auth (done)
+- [x] multiline text input support

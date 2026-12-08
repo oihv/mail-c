@@ -219,6 +219,78 @@ fn Net_Result recv_until_crlf_tls(SSL* ssl, String8* buf) {
   return out;
 }
 
+fn Net_Result recv_until_dot_crlf_tls_ex(SSL* ssl, String8* buf, u64 start) {
+  Net_Result out = {0};
+  out.status = Net_Status_Ok;
+
+  if (start > buf->size) {
+    start = buf->size;
+  }
+
+  while (buf->size < 3 ||
+         !(buf->str[buf->size - 3] == '.' &&
+           buf->str[buf->size - 2] == '\r' &&
+           buf->str[buf->size - 1] == '\n')) {
+    if (buf->size >= RECV_CAP - 1) {
+      out.status = Net_Status_ProtocolError;
+      return out;
+    }
+
+    Net_Result result =
+        net_recv_tls(ssl, buf->str + buf->size, RECV_CAP - 1 - buf->size);
+    if (result.status != Net_Status_Ok) {
+      out.status = result.status;
+      return out;
+    }
+    buf->size += result.bytes;
+  }
+
+  return out;
+}
+
+fn Net_Result recv_smtp_reply_tls(SSL* ssl, String8* buf) {
+  Net_Result out = {0};
+  out.status = Net_Status_Ok;
+  u64 scan = 0;
+  buf->size = 0;
+
+  for (;;) {
+    // Consume all complete lines currently in the buffer. A line whose fourth
+    // byte is '-' means the reply continues on the next line.
+    for (;;) {
+      String8 rest = str8_substr(*buf, r1u64(scan, buf->size));
+      u64 pos = str8_find(rest, CRLF);
+      if (pos == rest.size) {
+        break;
+      }
+
+      u64 line_start = scan;
+      u64 line_end = scan + pos;
+      scan = line_end + CRLF.size;
+
+      b32 continuation =
+          (line_end - line_start >= 4) && buf->str[line_start + 3] == '-';
+
+      if (!continuation) {
+        return out;
+      }
+    }
+
+    if (buf->size >= RECV_CAP - 1) {
+      out.status = Net_Status_ProtocolError;
+      return out;
+    }
+
+    Net_Result result =
+        net_recv_tls(ssl, buf->str + buf->size, RECV_CAP - 1 - buf->size);
+    if (result.status != Net_Status_Ok) {
+      out.status = result.status;
+      return out;
+    }
+    buf->size += result.bytes;
+  }
+}
+
 fn Net_Result recv_until_dot_crlf(int fd, String8* buf) {
   u64 bytes_sent = 0;
   Net_Result result = net_recv(fd, buf->str, RECV_CAP);
